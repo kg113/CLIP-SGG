@@ -12,9 +12,8 @@ import numpy as np
 from PIL import Image
 
 import torch
-from torch.utils.data import random_split
 
-from dataset import MiniFlickrDataset
+from dataset import MiniFlickrDataset, split_dataset_by_image
 from model import Net
 from config import Base
 from downloads import download_weights
@@ -31,12 +30,30 @@ parser.add_argument(
     help='Temperature for sampling'
 )
 
+parser.add_argument(
+    '-D',
+    '--dataset',
+    type=str,
+    default='30',
+    choices=['30', '8'],
+    help='Dataset to use: 30 (30k) or 8 (8k)'
+)
+
+parser.add_argument(
+    '-C',
+    '--checkpoint-name',
+    type=str,
+    default='model.pt',
+    help='Checkpoint filename inside weights_dir'
+)
+
 args = parser.parse_args()
 
-imgpath = "./evaluate/img/"
-targetcaptioncsv = './evaluate/captions.csv' 
-outpath = "./evaluate/out"
-checkpoint = "model.pt"
+dataset_path = f"./evaluate/{args.dataset}"
+imgpath = f"{dataset_path}/img/"
+targetcaptioncsv = f'{dataset_path}/captions.csv' 
+outpath = f"{dataset_path}/out"
+checkpoint = args.checkpoint_name
 modelsize = 'L'
 config = Base()
 
@@ -72,13 +89,14 @@ if __name__ == '__main__':
         device=device
     )
 
-    dataset = MiniFlickrDataset(os.path.join('evaluate', 'processed', 'dataset.pkl'))
+    dataset = MiniFlickrDataset(os.path.join('evaluate', args.dataset, 'processed', 'dataset.pkl'))
 
-    config.train_size = int(config.train_size * len(dataset))
-    config.val_size = int(config.val_size * len(dataset))
-    config.test_size = len(dataset) - config.train_size - config.val_size
-
-    _, _, test_dataset = random_split(dataset, [config.train_size, config.val_size, config.test_size])
+    _, _, test_dataset = split_dataset_by_image(
+        dataset,
+        train_ratio=config.train_size,
+        val_ratio=config.val_size,
+        seed=config.seed,
+    )
 
     if not os.path.exists(config.weights_dir):
         os.makedirs(config.weights_dir)
@@ -86,17 +104,34 @@ if __name__ == '__main__':
     if not os.path.isfile(ckp_path):
         download_weights(ckp_path, modelsize)
 
-    state = torch.load(ckp_path, map_location=device)
+    checkpoint_data = torch.load(ckp_path, map_location=device, weights_only=False)
+    state = checkpoint_data['model_state_dict'] if isinstance(checkpoint_data, dict) and 'model_state_dict' in checkpoint_data else checkpoint_data
     missing, unexpected = model.load_state_dict(state, strict=False)
-    #print("Missing keys:", missing)
-    #print("Unexpected keys:", unexpected)
 
     model.eval()
 
+    captions_map = {}
+    with open(targetcaptioncsv, 'r', encoding='utf-8', newline='') as csvfile:
+        reader = csv.DictReader(csvfile)
+        if reader.fieldnames:
+            reader.fieldnames = [c.strip() for c in reader.fieldnames]
+        for row in reader:
+            img_key = (row.get('image') or '').strip()
+            cap_val = row.get('caption') or ''
+            if row.get(None):
+                cap_val = cap_val + ',' + ','.join(row[None])
+            if img_key:
+                captions_map.setdefault(img_key, []).append(cap_val)
+
     target_csv = large_csv if modelsize == "L" else small_csv
     file_exists = os.path.isfile(target_csv)
+    seen_images = set()
 
     for img_name, _, _ in test_dataset:
+        if img_name in seen_images:
+            continue
+        seen_images.add(img_name)
+
         img = Image.open(os.path.join(imgpath, img_name)).convert('RGB')
 
         with torch.no_grad():
@@ -111,13 +146,17 @@ if __name__ == '__main__':
 
         plt.clf()
         plt.close()
-        targetcaption = next(row['caption'] for row in csv.DictReader(open(targetcaptioncsv)) if row['image'] == img_name)
+
+        target_captions = captions_map.get(img_name, [])[:5]
+        while len(target_captions) < 5:
+            target_captions.append("")
+
         with open(target_csv, mode="a", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
+            writer = csv.writer(f, quoting=csv.QUOTE_ALL)
 
             if not file_exists:
-                writer.writerow(["img_save_path", "caption","targetcaption"])
+                writer.writerow(["img_save_path", "caption", "targetcaption1", "targetcaption2", "targetcaption3", "targetcaption4", "targetcaption5"])
                 file_exists = True
 
-            writer.writerow([img_save_path, caption,targetcaption])
+            writer.writerow([img_save_path, caption] + target_captions)
         print(f'{img_save_path}, {caption}')

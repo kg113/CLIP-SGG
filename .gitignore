@@ -1,0 +1,29 @@
+# 模型權重（.pt / .pth / ckpt）
+*.pt
+*.pth
+*.ckpt
+weights/
+sgg/ckpt/
+
+# 資料集圖片與推論圖片輸出
+evaluate/*/img/
+evaluate/*/out/
+predic/input/
+predic/out/*.jpg
+predic/out/*.jpeg
+predic/out/*.png
+
+# 大型預處理特徵與資料集快取
+*.pkl
+evaluate/*/processed/
+
+# CSV 檔案
+*.csv
+
+# 舊備份、實驗 log 與 Python/IDE 快取
+backup/
+wandb/
+__pycache__/
+*.py[cod]
+.vscode/
+.ipynb_checkpoints/

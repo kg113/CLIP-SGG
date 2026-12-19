@@ -1,4 +1,5 @@
 import os
+import csv
 
 def fast_clean_and_initialize():
     out_dir = "./predic/out"
@@ -14,11 +15,14 @@ def fast_clean_and_initialize():
                         print(f"Error removing {file}: {e}")
 
     # 2. Ensure directory exists and write CSV
-    os.makedirs(out_dir, exist_ok=True)
-    csv_path = os.path.join(out_dir, "csv","large_outputs.csv")
+    csv_path = os.path.join(out_dir, "csv", "large_outputs.csv")
+    os.makedirs(os.path.dirname(csv_path), exist_ok=True)
     
-    with open(csv_path, "w", encoding="utf-8") as f:
-        f.write("img_save_path,caption,targetcaption\n")
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        csv.writer(f, quoting=csv.QUOTE_ALL).writerow([
+            "img_save_path", "caption", "targetcaption1", "targetcaption2",
+            "targetcaption3", "targetcaption4", "targetcaption5",
+        ])
 
 if __name__ == "__main__":
     fast_clean_and_initialize()

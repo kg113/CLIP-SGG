@@ -1,6 +1,7 @@
 import os
 import pickle
 import random
+import csv
 
 import numpy as np
 import pandas as pd
@@ -10,9 +11,49 @@ import torch
 from transformers import CLIPModel, CLIPProcessor
 from tqdm import tqdm
 
+def load_captions_df(captions_path: str) -> pd.DataFrame:
+    """Load captions CSV safely, preserving captions with quoted or unquoted commas."""
+    with open(captions_path, 'r', encoding='utf-8', newline='') as f:
+        rows = list(csv.reader(f, quotechar='"'))
+
+    if not rows:
+        return pd.DataFrame(columns=['image', 'caption'])
+
+    header = [col.strip() for col in rows[0]]
+    img_col = next((i for i, col in enumerate(header) if col.lower() == 'image'), 0)
+    cap_col = next((i for i, col in enumerate(header) if col.lower() == 'caption'), 1)
+
+    records = []
+    for row in rows[1:]:
+        if not row:
+            continue
+        if len(header) == 2 and img_col == 0 and len(row) > 2:
+            img_val = row[0].strip()
+            cap_val = ','.join(row[1:])
+        else:
+            img_val = row[img_col].strip() if len(row) > img_col else ''
+            cap_val = row[cap_col] if len(row) > cap_col else None
+        records.append((img_val, cap_val))
+
+    return pd.DataFrame(records, columns=['image', 'caption'])
+
+
 if __name__ == '__main__':
+    import argparse
+    
+    parser = argparse.ArgumentParser(description='生成數據集')
+    parser.add_argument(
+        '-D',
+        '--dataset',
+        type=str,
+        default='30',
+        choices=['30', '8'],
+        help='Dataset to use: 30 (30k) or 8 (8k)'
+    )
+    args = parser.parse_args()
+    
     SEED = 100
-    DATA_PATH = os.path.join(os.getcwd(), 'evaluate')
+    DATA_PATH = os.path.join(os.getcwd(), 'evaluate', args.dataset)
     BATCH_SIZE = 32  # Adjust based on GPU memory
 
     random.seed(SEED)
@@ -22,12 +63,23 @@ if __name__ == '__main__':
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print("CUDA Available:", torch.cuda.is_available())
 
-    preprocessor = CLIPProcessor.from_pretrained('openai/clip-vit-large-patch14')
+    preprocessor = CLIPProcessor.from_pretrained('openai/clip-vit-large-patch14', use_fast=True)
     model = CLIPModel.from_pretrained('openai/clip-vit-large-patch14').vision_model.to(device)
     model.eval()
 
-    df = pd.read_csv(os.path.join(DATA_PATH, 'captions.csv'))
-    df.columns = [col.strip() for col in df.columns]
+    captions_path = os.path.join(DATA_PATH, 'captions.csv')
+    df = load_captions_df(captions_path)
+
+    # Keep the source CSV in a consistent format on every machine/run:
+    # quote every field atomically so commas inside captions remain part of the caption.
+    tmp_captions_path = f'{captions_path}.tmp'
+    try:
+        df.to_csv(tmp_captions_path, index=False, quoting=csv.QUOTE_ALL, quotechar='"')
+        os.replace(tmp_captions_path, captions_path)
+    except Exception:
+        if os.path.exists(tmp_captions_path):
+            os.remove(tmp_captions_path)
+        raise
 
     # Clean up NaN captions directly in pandas before grouping
     df = df.dropna(subset=['caption'])

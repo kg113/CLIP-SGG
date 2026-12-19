@@ -14,18 +14,21 @@ from PIL import Image
 import torch
 from tqdm import tqdm
 
+
 class Trainer:
     def __init__(
-        self, 
-        model, 
-        optimizer, 
+        self,
+        model,
+        optimizer,
         scaler,
-        scheduler, 
-        train_loader, 
-        valid_loader, 
-        test_path='', 
-        ckp_path='', 
-        device='cpu'
+        scheduler,
+        train_loader,
+        valid_loader,
+        test_path='',
+        ckp_path='',
+        device='cpu',
+        amp_dtype=None,
+        log_interval=25,
     ):
         self.model = model
         self.optimizer = optimizer
@@ -36,107 +39,150 @@ class Trainer:
         self.test_path = test_path
         self.ckp_path = ckp_path
         self.device = device
+        self.log_interval = max(1, int(log_interval))
+
+        is_cuda = torch.device(device).type == 'cuda'
+        if amp_dtype == 'fp32' or not is_cuda:
+            self.use_amp = False
+            self.amp_dtype = None
+        elif amp_dtype is not None:
+            self.use_amp = True
+            self.amp_dtype = amp_dtype
+        else:
+            self.use_amp = True
+            self.amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+
+        self.use_scaler = (
+            self.scaler is not None
+            and self.scaler.is_enabled()
+            and self.amp_dtype == torch.float16
+        )
+        self.trainable_params = [p for p in self.model.parameters() if p.requires_grad]
 
         # Initialize attributes with defaults
         self.cur_lr = self.optimizer.param_groups[0]['lr']
         self.epoch = 0
         self.train_loss = []
         self.valid_loss = []
+        self.best_valid_loss = float('inf')
         self.test_result = None
 
         # load checkpoint (will override defaults if checkpoint exists)
-        if os.path.isfile(ckp_path):
+        if ckp_path and os.path.isfile(ckp_path):
             self._load_ckp(
-                ckp_path, 
-                optimizer=optimizer, 
-                scheduler=scheduler, 
-                scaler=scaler, 
+                ckp_path,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                scaler=scaler,
                 epoch=True,
-                train_loss=True, 
-                valid_loss=True, 
+                train_loss=True,
+                valid_loss=True,
                 device=device
             )
-                
+
     def train_epoch(self):
         self.model.train()
         self.epoch += 1
+        self.optimizer.zero_grad(set_to_none=True)
 
-        total_loss = 0
+        num_batches = len(self.train_loader)
+        running_loss = torch.zeros((), device=self.device)
 
-        loop = tqdm(self.train_loader, total=len(self.train_loader))
-        loop.set_description(f'Epoch: {self.epoch} | Loss: ---')
+        loop = tqdm(self.train_loader, total=num_batches, desc=f'Epoch: {self.epoch}')
         for batch_idx, (img_emb, cap, att_mask) in enumerate(loop):
+            img_emb = img_emb.to(self.device, non_blocking=True)
+            cap = cap.to(self.device, non_blocking=True)
+            att_mask = att_mask.to(self.device, non_blocking=True)
 
-            img_emb, cap, att_mask = img_emb.to(self.device), cap.to(self.device), att_mask.to(self.device)
-
-            with torch.amp.autocast('cuda'):
+            with torch.amp.autocast('cuda', dtype=self.amp_dtype, enabled=self.use_amp):
                 loss = self.model.train_forward(img_emb=img_emb, trg_cap=cap, att_mask=att_mask)
-            
-            self.scaler.scale(loss).backward()
-            self.scaler.unscale_(self.optimizer)
 
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=5.0)
+            if self.use_scaler:
+                self.scaler.scale(loss).backward()
+                self.scaler.unscale_(self.optimizer)
+                torch.nn.utils.clip_grad_norm_(self.trainable_params, max_norm=5.0)
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.trainable_params, max_norm=5.0)
+                self.optimizer.step()
 
-            self.scaler.step(self.optimizer)
-            self.scaler.update()
+            self.optimizer.zero_grad(set_to_none=True)
+            running_loss += loss.detach()
 
-            self.optimizer.zero_grad()
+            if (batch_idx + 1) % self.log_interval == 0 or (batch_idx + 1) == num_batches:
+                loop.set_postfix(loss=f'{(running_loss / (batch_idx + 1)).item():.3f}')
 
-            total_loss += loss.item()
-
-            loop.set_description(f'Epoch: {self.epoch} | Loss: {total_loss / (batch_idx + 1):.3f}')
-            loop.refresh()
-
+        avg_loss = (running_loss / max(1, num_batches)).item()
         self.cur_lr = self.optimizer.param_groups[0]['lr']
-        self.train_loss.append(total_loss / (batch_idx + 1))
+        self.train_loss.append(avg_loss)
 
         self.scheduler.step()
-    
+        return avg_loss
+
     def valid_epoch(self):
         self.model.eval()
 
-        total_loss = 0
+        num_batches = len(self.valid_loader)
+        running_loss = torch.zeros((), device=self.device)
 
-        loop = tqdm(self.valid_loader, total=len(self.valid_loader))
-        loop.set_description(f'Validation Loss: ---')
-        for batch_idx, (img_emb, cap, att_mask) in enumerate(loop):
+        loop = tqdm(self.valid_loader, total=num_batches, desc='Validation')
+        with torch.inference_mode():
+            for batch_idx, (img_emb, cap, att_mask) in enumerate(loop):
+                img_emb = img_emb.to(self.device, non_blocking=True)
+                cap = cap.to(self.device, non_blocking=True)
+                att_mask = att_mask.to(self.device, non_blocking=True)
 
-            img_emb, cap, att_mask = img_emb.to(self.device), cap.to(self.device), att_mask.to(self.device)
-
-            with torch.no_grad():
-                with torch.amp.autocast('cuda'):
-
+                with torch.amp.autocast('cuda', dtype=self.amp_dtype, enabled=self.use_amp):
                     loss = self.model.train_forward(img_emb=img_emb, trg_cap=cap, att_mask=att_mask)
 
-                    total_loss += loss.item()
-                    
-                    loop.set_description(f'Validation Loss: {total_loss / (batch_idx + 1):.3f}')
-                    loop.refresh()
+                running_loss += loss.detach()
+                if (batch_idx + 1) % self.log_interval == 0 or (batch_idx + 1) == num_batches:
+                    loop.set_postfix(loss=f'{(running_loss / (batch_idx + 1)).item():.3f}')
 
-        self.valid_loss.append(total_loss / (batch_idx + 1))
+        avg_loss = (running_loss / max(1, num_batches)).item()
+        self.valid_loss.append(avg_loss)
+        return avg_loss
 
     def _clean_caption(self, text):
-        """Post-process generated caption to remove artifact punctuation that hurts metrics."""
-        if not isinstance(text, str):
-            text = str(text)
-        # Strip trailing loose periods/spaces
-        text = text.replace('. .', '').strip()
-        while text.endswith('.'):
-            text = text[:-1].strip()
-        if text:
-            text = text[0].upper() + text[1:] + '.'
+        """
+        Escapes matplotlib/LaTeX special characters and ensures trailing period for plotting.
+        """
+        from model import sanitize_caption
+        text = sanitize_caption(text, escape_latex=True)
+        if text and not text.endswith('.'):
+            text += '.'
         return text
 
-    def test_step(self):
-        """Test on images in the folder with robust grid sizing and text cleanup."""
+    def test_step(self, num_examples=8, batch_size=8):
+        """Test on a small grid of images using batched inference and clean titles."""
         self.model.eval()
 
-        # Get all images
-        image_files = sorted([f for f in os.listdir(self.test_path) if f.endswith('.jpg')])
-        num_examples = min(len(image_files), 100)  # limit to 100 for safety
-        
-        if num_examples == 0:
+        if not os.path.exists(self.test_path):
+            print(f"Warning: Test path not found: {self.test_path}. Skipping test step.")
+            self.test_result = None
             return
+
+        image_files = sorted([f for f in os.listdir(self.test_path) if f.endswith('.jpg')])
+        num_examples = min(len(image_files), num_examples)
+
+        if num_examples == 0:
+            print(f"Warning: No images found in {self.test_path}. Skipping test step.")
+            self.test_result = None
+            return
+
+        imgs = [
+            Image.open(os.path.join(self.test_path, img_name)).convert('RGB')
+            for img_name in image_files[:num_examples]
+        ]
+
+        captions = []
+        with torch.inference_mode(), torch.amp.autocast('cuda', dtype=self.amp_dtype, enabled=self.use_amp):
+            for start in range(0, len(imgs), max(1, batch_size)):
+                batch_imgs = imgs[start:start + max(1, batch_size)]
+                results = self.model.generate_batch(batch_imgs)
+                captions.extend(cap for cap, _ in results)
 
         ncols = 2
         nrows = (num_examples + ncols - 1) // ncols
@@ -144,20 +190,13 @@ class Trainer:
         fig, axs = plt.subplots(nrows, ncols, figsize=(20, 6 * nrows))
         axs = np.atleast_2d(axs)
 
-        for idx, img_name in enumerate(image_files[:num_examples]):
-            img = Image.open(os.path.join(self.test_path, img_name))
-
-            with torch.no_grad():
-                caption, _ = self.model(img)
-
+        for idx, (img, caption) in enumerate(zip(imgs, captions)):
             cleaned_caption = self._clean_caption(caption)
-
             row, col = idx // ncols, idx % ncols
             axs[row, col].imshow(img)
             axs[row, col].set_title(cleaned_caption, usetex=False, fontsize=10)
             axs[row, col].axis('off')
-            
-        # Hide any unused subplots in the grid
+
         for idx in range(num_examples, nrows * ncols):
             row, col = idx // ncols, idx % ncols
             axs[row, col].axis('off')
@@ -165,17 +204,16 @@ class Trainer:
         buf = io.BytesIO()
         plt.savefig(buf, format='png', bbox_inches='tight')
         buf.seek(0)
-
         plt.close(fig)
 
         self.test_result = Image.open(io.BytesIO(buf.getvalue()))
 
     def get_training_data(self):
         return {
-            'train_loss': self.train_loss, 
-            'valid_loss': self.valid_loss, 
-            'lr': self.cur_lr, 
-            'examples': self.test_result    
+            'train_loss': self.train_loss,
+            'valid_loss': self.valid_loss,
+            'lr': self.cur_lr,
+            'examples': self.test_result
         }
 
     def save_ckp(self, ckp_path):
@@ -187,20 +225,21 @@ class Trainer:
                 'scheduler_state_dict': self.scheduler.state_dict(),
                 'scaler_state_dict': self.scaler.state_dict(),
                 'tloss': self.train_loss,
-                'vloss': self.valid_loss
-            }, 
+                'vloss': self.valid_loss,
+                'best_valid_loss': self.best_valid_loss
+            },
             ckp_path
-        )   
+        )
 
     def _load_ckp(
-        self, 
+        self,
         checkpoint_fpath,
-        optimizer=False, 
-        scheduler=False, 
-        scaler=False, 
-        epoch=False, 
-        train_loss=False, 
-        valid_loss=False, 
+        optimizer=False,
+        scheduler=False,
+        scaler=False,
+        epoch=False,
+        train_loss=False,
+        valid_loss=False,
         device='cpu'
     ):
         '''
@@ -211,11 +250,14 @@ class Trainer:
         if isinstance(checkpoint, dict) and 'model_state_dict' in checkpoint:
             self.model.load_state_dict(checkpoint['model_state_dict'])
             if optimizer and 'optimizer_state_dict' in checkpoint:
-                self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+                try:
+                    self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
+                except ValueError as e:
+                    print(f"Warning: Could not restore optimizer state ({e}); starting optimizer fresh.")
 
             if scheduler and 'scheduler_state_dict' in checkpoint:
                 self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
-            
+
             if scaler and 'scaler_state_dict' in checkpoint:
                 self.scaler.load_state_dict(checkpoint['scaler_state_dict'])
 
@@ -227,8 +269,13 @@ class Trainer:
 
             if valid_loss and 'vloss' in checkpoint:
                 self.valid_loss = checkpoint['vloss']
+                if self.valid_loss:
+                    self.best_valid_loss = float(min(self.valid_loss))
+
+            if 'best_valid_loss' in checkpoint:
+                self.best_valid_loss = float(checkpoint['best_valid_loss'])
         else:
-            print(f"Warning: Checkpoint format not recognized. Loading only model weights.")
+            print("Warning: Checkpoint format not recognized. Loading only model weights.")
             if isinstance(checkpoint, dict):
                 self.model.load_state_dict(checkpoint, strict=False)
             else:
